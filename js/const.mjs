@@ -269,7 +269,12 @@ const decodeDailyTaskResponse = (encryptedString) => {
  * @summary 如果是任何情况下都要打印的信息，就用console，如果只是调试的信息，就用debugLogger
  * */
 export const debugLogger = (level, ...msg) => {
-  if (devMode) console[level](...msg);
+  if (!devMode) return;
+  if (typeof console[level] === "function") {
+    console[level](...msg);
+  } else {
+    console.log(level, ...msg);
+  }
 };
 
 /**

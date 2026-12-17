@@ -61,7 +61,7 @@
     let _range = getSelection().getRangeAt(0);
     selectionRange = _range;
     if (event && storage.clickLookup) {
-      selectionParentBody = event.target.getRootNode().body;
+      selectionParentBody = event.target.getRootNode().body || document.body;
       let matchResult = getSelection()
         .toString()
         .trim()
@@ -75,7 +75,7 @@
         });
       }
     } else {
-      selectionParentBody = _range.startContainer.ownerDocument.body;
+      selectionParentBody = _range.startContainer.ownerDocument.body || document.body;
     }
   };
 
@@ -192,7 +192,7 @@
 
     // 1. 获取选中区域的边界矩形 (相对于视口)
     const rect = getSelectionRect(selectionRange);
-    debugLogger("rect", rect);
+    debugLogger("log", "rect", rect);
 
     // 2. 获取视口的尺寸
     const viewportWidth = window.innerWidth;
@@ -301,6 +301,43 @@
     arrowElement.style.rotate = arrow.rotate;
   }
 
+  /** 创建 DOM 节点的辅助函数，避免在 YouTube 等开启 TrustedHTML 的站点触发 CSP 拦截 */
+  const createEl = (tag, attrs = {}, children = []) => {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null) continue;
+      if (k === "className") el.className = v;
+      else if (k === "textContent") el.textContent = v;
+      else if (k === "style" && typeof v === "string") el.setAttribute("style", v);
+      else if (k.startsWith("data-")) el.setAttribute(k, v);
+      else el.setAttribute(k, v);
+    }
+    for (const child of children) {
+      if (child === undefined || child === null) continue;
+      el.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return el;
+  };
+
+  /** 将包含 <vocab>...</vocab> 标签的例句安全渲染为 DOM 节点 */
+  const buildExampleNodes = (rawText) => {
+    const nodes = [];
+    const regex = /<vocab>([\s\S]*?)<\/vocab>/gi;
+    let lastIndex = 0;
+    let match;
+    while ((match = regex.exec(rawText)) !== null) {
+      if (match.index > lastIndex) {
+        nodes.push(document.createTextNode(rawText.slice(lastIndex, match.index)));
+      }
+      nodes.push(createEl("b", { textContent: match[1] }));
+      lastIndex = regex.lastIndex;
+    }
+    if (lastIndex < rawText.length) {
+      nodes.push(document.createTextNode(rawText.slice(lastIndex)));
+    }
+    return nodes;
+  };
+
   /**
    * 根据参数和设置渲染弹出框，并处理弹出框上的各种事件
    * @function popover
@@ -313,73 +350,160 @@
     if (!selectionParentBody) {
       pendingSearchSelection();
     }
-
-    /** 先根据选区确定弹出框的位置，生成弹出框，然后根据参数和设置，往里面插入内容*/
-    let html = `<div id="__shanbay-popover" class="invisible">
-      <div id="shanbay-arrow"></div>
-      <div id="shanbay-inner">
-        <div id="shanbay-title" style="border: none;"></div>
-      </div>
-    </div>`;
+    const hostBody = selectionParentBody || document.body;
 
     /** 这里是为了防止多次调用popover产生多个弹出框的。因为一次查询最起码会调用两次popover*/
     if (!document.querySelector("#__shanbay-popover")) {
-      selectionParentBody.insertAdjacentHTML("beforeEnd", html);
+      const container = createEl("div", { id: "__shanbay-popover", className: "invisible" }, [
+        createEl("div", { id: "shanbay-arrow" }),
+        createEl("div", { id: "shanbay-inner" }, [
+          createEl("div", { id: "shanbay-title", style: "border: none;" }),
+        ]),
+      ]);
+      hostBody.appendChild(container);
     }
 
     const mainContainer = document.querySelector("#__shanbay-popover");
+    const innerEl = mainContainer.querySelector("#shanbay-inner");
 
     if (res.loading) {
       /** 查询之前和未登录的提示信息*/
-      mainContainer.querySelector("#shanbay-title").innerHTML = res.msg;
+      const titleEl = mainContainer.querySelector("#shanbay-title");
+      if (titleEl) {
+        titleEl.textContent = res.msg;
+      }
+      calculatePopoverPosition();
     } else if (res.data.msg) {
-      mainContainer.querySelector("#shanbay-inner").innerHTML = `
-    <div id="shanbay-title" class="has-error">
-      <div class="error-message">${res.data.msg}</div>
-      ${[400, 401, 403].includes(res.data.status) ? '<div class="login"><a href="https://web.shanbay.com/web/account/login/" target="_blank" class="shanbay-btn">去登录</a></div>' : ""}
-    </div>`;
+      const errorChildren = [
+        createEl("div", { className: "error-message", textContent: res.data.msg }),
+      ];
+      if ([400, 401, 403].includes(res.data.status)) {
+        errorChildren.push(
+          createEl("div", { className: "login" }, [
+            createEl("a", {
+              href: "https://web.shanbay.com/web/account/login/",
+              target: "_blank",
+              className: "shanbay-btn",
+              textContent: "去登录",
+            }),
+          ]),
+        );
+      }
+      innerEl.replaceChildren(
+        createEl("div", { id: "shanbay-title", className: "has-error" }, errorChildren),
+      );
+      calculatePopoverPosition();
     } else {
       /** 查询单词或者单词其他操作成功*/
       let data = res.data;
-      const assemblyPronunciationStr = () => {
-        if (!data.audios.length) return "";
-        let str = "";
+      const buildPronunciationNodes = () => {
+        const nodes = [];
+        if (!data.audios || !data.audios.length) return nodes;
         if (data.audios[0].uk) {
-          str += "<div>";
-          str += `<span>uk: </span><small>/${data.audios[0].uk.ipa}/</small> `;
-          if (data.audios[0].uk.urls.length)
-            str += `<span class="speaker uk" data-target="${data.audios[0].uk.urls[0]}"></span> `;
-          str += "</div>";
+          const ukChildren = [
+            createEl("span", { textContent: "uk: " }),
+            createEl("small", { textContent: `/${data.audios[0].uk.ipa}/` }),
+            " ",
+          ];
+          if (data.audios[0].uk.urls && data.audios[0].uk.urls.length) {
+            ukChildren.push(
+              createEl("span", {
+                className: "speaker uk",
+                "data-target": data.audios[0].uk.urls[0],
+              }),
+              " ",
+            );
+          }
+          nodes.push(createEl("div", {}, ukChildren));
         }
         if (data.audios[0].us) {
-          str += "<div>";
-          str += `<span>us: </span><small>/${data.audios[0].us.ipa}/</small> `;
-          if (data.audios[0].us.urls.length)
-            str += `<span class="speaker us" data-target="${data.audios[0].us.urls[0]}"></span> `;
-          str += "</div>";
+          const usChildren = [
+            createEl("span", { textContent: "us: " }),
+            createEl("small", { textContent: `/${data.audios[0].us.ipa}/` }),
+            " ",
+          ];
+          if (data.audios[0].us.urls && data.audios[0].us.urls.length) {
+            usChildren.push(
+              createEl("span", {
+                className: "speaker us",
+                "data-target": data.audios[0].us.urls[0],
+              }),
+              " ",
+            );
+          }
+          nodes.push(createEl("div", {}, usChildren));
         }
-        return str;
+        return nodes;
       };
-      let contentHtml = `
-      <div id="shanbay-title">
-          <span class="word">${data.content}</span>
-          <a class="check-detail" href="https://web.shanbay.com/wordsweb/#/detail/${data.id}" target="_blank"> 查看详情 </a>
-          <div class="phonetic-symbols">${assemblyPronunciationStr()}</div>
-      </div>
-      <div id="shanbay-content">
-          <div class="simple-definition">
-              ${storage.paraphrase !== "English" ? (data.definitions.cn.length ? `<div><b>中文：</b> ${data.definitions.cn.map((p) => `<div><span style="color: #333">${p.pos} </span><span>${p.def}</span></div>`).join("")}</div>` : "") : ""}
-              ${storage.paraphrase !== "Chinese" ? (data.definitions.en.length ? `<div><b>英文：</b>${data.definitions.en.map((p) => `<div><span style="color: #333">${p.pos} </span><span>${p.def}</span></div>`).join("")}</div>` : "") : ""}
-          </div>
-          <div id="shanbay-example-sentence-div" class="hide"></div>
-          <div id="shanbay-footer">
-            <span id="shanbay-example-sentence-span" class="hide"><button id="shanbay-example-sentence-btn" class="shanbay-btn">查看例句</button></span>
-            ${data.exists === "error" ? "" : `<span id="shanbay-add-word-span"><button id="shanbay-add-word-btn" class="shanbay-btn ${data.exists ? "forget" : ""}">${data.exists ? "我忘了" : "添加"}</button></span>`}
-          </div>
-      </div>
-    `;
 
-      mainContainer.querySelector("#shanbay-inner").innerHTML = contentHtml;
+      const defChildren = [];
+      if (storage.paraphrase !== "English" && data.definitions?.cn?.length) {
+        defChildren.push(
+          createEl("div", {}, [
+            createEl("b", { textContent: "中文：" }),
+            " ",
+            ...data.definitions.cn.map((p) =>
+              createEl("div", {}, [
+                createEl("span", { style: "color: #333", textContent: `${p.pos} ` }),
+                createEl("span", { textContent: p.def }),
+              ]),
+            ),
+          ]),
+        );
+      }
+      if (storage.paraphrase !== "Chinese" && data.definitions?.en?.length) {
+        defChildren.push(
+          createEl("div", {}, [
+            createEl("b", { textContent: "英文：" }),
+            ...data.definitions.en.map((p) =>
+              createEl("div", {}, [
+                createEl("span", { style: "color: #333", textContent: `${p.pos} ` }),
+                createEl("span", { textContent: p.def }),
+              ]),
+            ),
+          ]),
+        );
+      }
+
+      const footerChildren = [
+        createEl("span", { id: "shanbay-example-sentence-span", className: "hide" }, [
+          createEl("button", {
+            id: "shanbay-example-sentence-btn",
+            className: "shanbay-btn",
+            textContent: "查看例句",
+          }),
+        ]),
+      ];
+      if (data.exists !== "error") {
+        footerChildren.push(
+          createEl("span", { id: "shanbay-add-word-span" }, [
+            createEl("button", {
+              id: "shanbay-add-word-btn",
+              className: `shanbay-btn ${data.exists ? "forget" : ""}`.trim(),
+              textContent: data.exists ? "我忘了" : "添加",
+            }),
+          ]),
+        );
+      }
+
+      const titleNode = createEl("div", { id: "shanbay-title" }, [
+        createEl("span", { className: "word", textContent: data.content }),
+        createEl("a", {
+          className: "check-detail",
+          href: `https://web.shanbay.com/wordsweb/#/detail/${data.id}`,
+          target: "_blank",
+          textContent: " 查看详情 ",
+        }),
+        createEl("div", { className: "phonetic-symbols" }, buildPronunciationNodes()),
+      ]);
+
+      const contentNode = createEl("div", { id: "shanbay-content" }, [
+        createEl("div", { className: "simple-definition" }, defChildren),
+        createEl("div", { id: "shanbay-example-sentence-div", className: "hide" }),
+        createEl("div", { id: "shanbay-footer" }, footerChildren),
+      ]);
+
+      innerEl.replaceChildren(titleNode, contentNode);
 
       calculatePopoverPosition();
 
@@ -463,21 +587,38 @@
         popover({ loading: false, data: res.data });
         break;
       case "addOrForget":
-        if (res.data.errors === "SUCCESS") {
-          addWordSpan.innerHTML = "添加失败";
-        } else {
-          addWordSpan.innerHTML = "添加成功";
+        if (addWordSpan) {
+          addWordSpan.textContent = res.data.errors === "SUCCESS" ? "添加失败" : "添加成功";
         }
         break;
       case "getWordExample":
-        exampleSentenceDiv.innerHTML = res.data
-          .map(
-            (item, index) =>
-              `<p>${index + 1}, ${item.content_en.replaceAll("vocab", "b")} <span class="speaker" data-target="${item.audio.us.urls[0]}"></span></p><p>  ${item.content_cn}</p>`,
-          )
-          .join("");
-        exampleSentenceDiv.className = "simple-definition";
-        exampleSentenceSpan.innerHTML = "";
+        if (exampleSentenceDiv) {
+          const exNodes = [];
+          res.data.forEach((item, index) => {
+            const enChildren = [
+              `${index + 1}, `,
+              ...buildExampleNodes(item.content_en || ""),
+              " ",
+            ];
+            if (item.audio?.us?.urls?.length) {
+              enChildren.push(
+                createEl("span", {
+                  className: "speaker",
+                  "data-target": item.audio.us.urls[0],
+                }),
+              );
+            }
+            exNodes.push(
+              createEl("p", {}, enChildren),
+              createEl("p", { textContent: `  ${item.content_cn || ""}` }),
+            );
+          });
+          exampleSentenceDiv.replaceChildren(...exNodes);
+          exampleSentenceDiv.className = "simple-definition";
+        }
+        if (exampleSentenceSpan) {
+          exampleSentenceSpan.replaceChildren();
+        }
         Array.from(exampleSentenceDiv.querySelectorAll(".speaker")).forEach(
           (dom) => {
             dom.addEventListener("click", function () {
@@ -499,9 +640,10 @@
    * */
   const hidePopover = (delay) => {
     setTimeout(function () {
-      selectionParentBody.removeChild(
-        document.querySelector("#__shanbay-popover"),
-      );
+      const popoverEl = document.querySelector("#__shanbay-popover");
+      if (popoverEl && popoverEl.parentNode) {
+        popoverEl.parentNode.removeChild(popoverEl);
+      }
       selectionParentBody = null;
     }, delay || 0);
   };
